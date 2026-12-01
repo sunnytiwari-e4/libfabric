@@ -58,6 +58,33 @@ static struct fi_ops vrb_mr_fi_ops = {
 };
 
 #if VERBS_HAVE_DMABUF_MR
+enum vrb_dmabuf_failover_policy {
+	VRB_DMABUF_FAILOVER_NEVER = 0,
+	VRB_DMABUF_FAILOVER_TRY,
+	VRB_DMABUF_FAILOVER_ALWAYS,
+};
+
+static ofi_atomic32_t vrb_dmabuf_failover_policy[OFI_HMEM_MAX];
+static pthread_once_t vrb_dmabuf_failover_once = PTHREAD_ONCE_INIT;
+
+static void vrb_dmabuf_failover_init(void)
+{
+	static const int init_policy[OFI_HMEM_MAX] = {
+		[FI_HMEM_SYSTEM] = VRB_DMABUF_FAILOVER_ALWAYS,
+		[FI_HMEM_CUDA] = VRB_DMABUF_FAILOVER_TRY,
+		[FI_HMEM_ROCR] = VRB_DMABUF_FAILOVER_TRY,
+		[FI_HMEM_ZE] = VRB_DMABUF_FAILOVER_TRY,
+		[FI_HMEM_NEURON] = VRB_DMABUF_FAILOVER_NEVER,
+		[FI_HMEM_SYNAPSEAI] = VRB_DMABUF_FAILOVER_NEVER,
+		[FI_HMEM_MUSA] = VRB_DMABUF_FAILOVER_NEVER,
+	};
+	size_t i;
+
+	for (i = 0; i < OFI_HMEM_MAX; i++)
+		ofi_atomic_initialize32(&vrb_dmabuf_failover_policy[i],
+					init_policy[i]);
+}
+
 static struct ibv_mr *vrb_reg_hmem_dmabuf(enum fi_hmem_iface iface,
 					  struct ibv_pd *pd, const void *buf,
 					  size_t len, int vrb_access)
@@ -67,18 +94,17 @@ static struct ibv_mr *vrb_reg_hmem_dmabuf(enum fi_hmem_iface iface,
 	uint64_t offset;
 	struct ibv_mr *mr;
 	int saved_errno = 0;
-	enum { TRY, ALWAYS, NEVER };
-	static int failover_policy[] = {
-		[FI_HMEM_SYSTEM] = ALWAYS,
-		[FI_HMEM_CUDA] = TRY,
-		[FI_HMEM_ROCR] = TRY,
-		[FI_HMEM_ZE] = TRY,
-		[FI_HMEM_NEURON] = NEVER,
-		[FI_HMEM_SYNAPSEAI] = NEVER,
-		[FI_HMEM_MUSA] = NEVER,
-	};
+	int policy;
 
-	if (failover_policy[iface] == ALWAYS)
+	if ((unsigned int) iface >= OFI_HMEM_MAX) {
+		errno = EINVAL;
+		return NULL;
+	}
+
+	pthread_once(&vrb_dmabuf_failover_once, vrb_dmabuf_failover_init);
+
+	policy = ofi_atomic_get32(&vrb_dmabuf_failover_policy[iface]);
+	if (policy == VRB_DMABUF_FAILOVER_ALWAYS)
 		goto failover;
 
 	err = ofi_hmem_get_dmabuf_fd(iface, buf, len, &fd, &offset);
@@ -100,13 +126,16 @@ static struct ibv_mr *vrb_reg_hmem_dmabuf(enum fi_hmem_iface iface,
 	errno = saved_errno;
 	saved_errno = 0;
 
-	if (!mr && failover_policy[iface] == TRY &&
+	if (!mr && policy == VRB_DMABUF_FAILOVER_TRY &&
 	    vrb_gl_data.peer_mem_support) {
 		saved_errno = errno;
 		goto failover;
 	}
 
-	failover_policy[iface] = NEVER;
+	if (policy == VRB_DMABUF_FAILOVER_TRY)
+		ofi_atomic_cas_bool32(&vrb_dmabuf_failover_policy[iface],
+				      VRB_DMABUF_FAILOVER_TRY,
+				      VRB_DMABUF_FAILOVER_NEVER);
 	return mr;
 
 failover:
@@ -121,8 +150,10 @@ failover:
 		return NULL;
 	}
 
-	if (failover_policy[iface] == TRY) {
-		failover_policy[iface] = ALWAYS;
+	if (policy == VRB_DMABUF_FAILOVER_TRY &&
+	    ofi_atomic_cas_bool32(&vrb_dmabuf_failover_policy[iface],
+				  VRB_DMABUF_FAILOVER_TRY,
+				  VRB_DMABUF_FAILOVER_ALWAYS)) {
 		FI_INFO(&vrb_prov, FI_LOG_MR,
 			"Failover on: ibv_reg_dmabuf_mr() ==> ibv_reg_mr(), iface %d\n", iface);
 	}
