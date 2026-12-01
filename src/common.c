@@ -39,6 +39,8 @@
 #include "config.h"
 
 #include <complex.h>
+#include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -305,14 +307,23 @@ uint32_t ofi_generate_seed(void)
 static bool ofi_parse_env_int(const char *name, int *out)
 {
 	const char *e = getenv(name);
+	char *ep;
+	int saved_errno;
+	long val;
+
 	if (!e || !*e)
 		return false;
 
-	char *ep;
-	long val = strtol(e, &ep, 10);
-	if (ep == e)
+	saved_errno = errno;
+	errno = 0;
+	val = strtol(e, &ep, 10);
+	if (errno == ERANGE || ep == e || *ep != '\0' ||
+	    val < INT_MIN || val > INT_MAX) {
+		errno = saved_errno;
 		return false;
+	}
 
+	errno = saved_errno;
 	*out = (int) val;
 	return true;
 }
@@ -328,6 +339,7 @@ void ofi_get_local_rank_info(int *local_rank_count, int *local_rank)
 		{ "PSC_MPI_PPN", "PSC_MPI_NODE_RANK" },
 		{ "LOCAL_WORLD_SIZE", "LOCAL_RANK" },
 		{ "SLURM_NTASKS_PER_NODE", "SLURM_LOCALID" },
+		{ "PALS_LOCAL_SIZE", "PALS_LOCAL_RANKID" },
 		{ "CCL_LOCAL_SIZE", "CCL_LOCAL_RANK" },
 	};
 
@@ -341,8 +353,12 @@ void ofi_get_local_rank_info(int *local_rank_count, int *local_rank)
 		if (ofi_parse_env_int(launchers[i].count_var, &count) && count > 0) {
 			if (local_rank_count)
 				*local_rank_count = count;
-			if (local_rank)
-				ofi_parse_env_int(launchers[i].rank_var, local_rank);
+			if (local_rank) {
+				int rank;
+				if (ofi_parse_env_int(launchers[i].rank_var, &rank) &&
+				    rank >= 0)
+					*local_rank = rank;
+			}
 			return;
 		}
 	}
